@@ -39,14 +39,20 @@ rules apply as usual.
 The first GPS fix can take several minutes. If Axon doesn't grant the channel you
 picked, hostapd moves to another one.
 
-If there's no grant at all, 6 GHz stays on at `ubi2`'s normal power, which can be
-higher than what Axon would allow. hostapd tries again every 3 minutes.
+If there's no grant, or you turn AFC off, a router set to `US` uses the FCC's low power
+indoor (LPI) limits. It also uses them for the channels and widths that a grant doesn't
+cover. LPI is only allowed indoors. While AFC is on, hostapd tries again every 3
+minutes until it gets one.
 
-You can see the limits the driver is using, per channel and in half dBm, with:
+You can see the limits from the grant, per channel and in half dBm for each antenna,
+with:
 
 ```sh
 cat /sys/kernel/debug/ieee80211/phy0/mt76/afc_table
 ```
+
+127 means the grant doesn't cover it. Without a grant, it says that the table doesn't
+exist.
 
 ## Go back to plain `ubi2`
 
@@ -79,6 +85,9 @@ A grant limits the power after the antennas, so their gain counts too. That's 6 
 this router, from its FCC reports. [Patch 0004](patches/0004-airoha-set-the-6-GHz-antenna-gain-of-the-W1700K.patch)
 puts it in the device tree, and [patch 0005](patches/0005-mt76-count-the-antenna-gain-in-AFC-limits.patch)
 makes the driver take it off.
+
+[Patch 0006](patches/0006-mt76-use-LPI-limits-in-the-US-without-a-grant.patch) adds the
+LPI limits. It only does something when the country is `US`.
 
 [`w1700k-afc`](w1700k-afc) is the part specific to this router. It unlocks the
 certificate, reads the serial number, FCC ID and GPS position, and passes them to

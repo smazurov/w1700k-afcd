@@ -1,0 +1,207 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Patrick Steger <brain007@gmail.com>
+Date: Wed, 30 Dec 2026 11:50:41 -0500
+Subject: [PATCH] mt76: use LPI limits in the US without a grant
+
+Without an AFC grant, a 6 GHz access point in the US has to keep to the low
+power indoor (LPI) limits of 5 dBm/MHz and 30 dBm EIRP. The driver uses the
+limit of the regulatory database instead, which is a flat 30 dBm here.
+
+Apply the LPI limits in the driver, also to the channels and widths that a
+grant does not cover. This is only for the country US and only for boards
+that have the antenna gain in the device tree.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ ...LPI-limits-in-the-US-without-a-grant.patch | 182 ++++++++++++++++++
+ 1 file changed, 182 insertions(+)
+ create mode 100644 package/kernel/mt76/patches/mtk-9002-wifi-mt76-mt7996-use-LPI-limits-in-the-US-without-a-grant.patch
+
+diff --git a/package/kernel/mt76/patches/mtk-9002-wifi-mt76-mt7996-use-LPI-limits-in-the-US-without-a-grant.patch b/package/kernel/mt76/patches/mtk-9002-wifi-mt76-mt7996-use-LPI-limits-in-the-US-without-a-grant.patch
+new file mode 100644
+index 0000000..9920a65
+--- /dev/null
++++ b/package/kernel/mt76/patches/mtk-9002-wifi-mt76-mt7996-use-LPI-limits-in-the-US-without-a-grant.patch
+@@ -0,0 +1,182 @@
++From: Patrick Steger <brain007@gmail.com>
++Subject: [PATCH] wifi: mt76: mt7996: use LPI limits in the US without a grant
++
++In the US, a 6 GHz access point may only use standard power with an AFC
++grant (47 CFR 15.407(k)). Without one, it has to be a low power indoor
++(LPI) access point, which is limited to 5 dBm/MHz and 30 dBm EIRP
++(47 CFR 15.407(a)(5)). The same goes for the channels and widths that a
++grant does not cover.
++
++The regulatory database cannot hold both limits, and it has no limit per
++MHz, so apply the LPI limits in the driver. Legacy OFDM gets its own value,
++because it puts the same power in fewer tones than 20 MHz HE does.
++
++This is only for the country US, and only for boards that have the antenna
++gain in the device tree. Nothing changes for the others. The country can
++change while the radio is on, so send the limits again when it does.
++
++Assisted-by: Claude:claude-opus-5-6
++Signed-off-by: Patrick Steger <brain007@gmail.com>
++---
++ mt7996/init.c | 11 ++++++
++ mt7996/mcu.c  | 99 +++++++++++++++++++++++++++++++++++++++++++--------
++ 2 files changed, 96 insertions(+), 14 deletions(-)
++
++--- a/mt7996/init.c
+++++ b/mt7996/init.c
++@@ -469,6 +469,17 @@ mt7996_regd_notifier(struct wiphy *wiphy
++ 		phy->mt76->dfs_state = MT_DFS_STATE_UNKNOWN;
++ 		mt7996_dfs_set_radar_required(phy);
++ 		mt7996_dfs_init_radar_detector(phy);
+++
+++		/* the LPI limits depend on the country */
+++		if (!phy->mt76->cap.has_6ghz || phy->antenna_gain < 0)
+++			continue;
+++
+++		mutex_lock(&dev->mt76.mutex);
+++		if (test_bit(MT76_STATE_RUNNING, &phy->mt76->state) &&
+++		    mt7996_mcu_set_txpower_sku(phy))
+++			dev_err(dev->mt76.dev,
+++				"failed to update the 6 GHz power limits\n");
+++		mutex_unlock(&dev->mt76.mutex);
++ 	}
++ }
++ 
++--- a/mt7996/mcu.c
+++++ b/mt7996/mcu.c
++@@ -11007,24 +11007,95 @@ int mt7996_mcu_set_tx_power_ctrl(struct
++ 				 &req, sizeof(req), true);
++ }
++ 
++-static int mt7996_afc_update_power_limit(struct mt7996_dev *dev,
+++/* The FCC limit for an indoor access point without an AFC grant, 47 CFR
+++ * 15.407(a)(5): 5 dBm/MHz and at most 30 dBm EIRP. This is the EIRP over the
+++ * tones of each type in 0.5 dBm, rounded down.
+++ */
+++#define MT7996_LPI_EIRP_OFDM	34
+++static const s8 mt7996_lpi_eirp[afc_power_table_num] = {
+++	[afc_power_bw20] = 35,
+++	[afc_power_bw40] = 41,
+++	[afc_power_bw80] = 47,
+++	[afc_power_bw160] = 53,
+++	[afc_power_bw320_1] = 59,
+++	[afc_power_bw320_2] = 59,
+++	[afc_power_ru26] = 16,
+++	[afc_power_ru52] = 22,
+++	[afc_power_ru78] = 25,
+++	[afc_power_ru106] = 28,
+++	[afc_power_ru132] = 30,
+++	[afc_power_ru726] = 45,
+++	[afc_power_ru1480] = 51,
+++	[afc_power_ru1772] = 52, /* 996 + 484 + 242 tones */
+++	[afc_power_ru2476] = 55,
+++	[afc_power_ru2988] = 57,
+++	[afc_power_ru3472] = 58,
+++};
+++
+++/* Only where these rules apply, and only if the antenna gain is known */
+++static bool mt7996_has_lpi_limits(struct mt7996_phy *phy)
+++{
+++	return phy->antenna_gain >= 0 &&
+++	       !memcmp(phy->dev->mt76.alpha2, "US", 2);
+++}
+++
+++static bool mt7996_has_6ghz_limits(struct mt7996_phy *phy)
+++{
+++	return phy->mt76->cap.has_6ghz &&
+++	       (phy->dev->mt76.afc_power_table || mt7996_has_lpi_limits(phy));
+++}
+++
+++/* Per-chain limits of a 6 GHz channel. Types that the AFC grant does not cover
+++ * get the LPI limit where there is one, and AFC_INVALID_POWER elsewhere.
+++ */
+++static int mt7996_get_6ghz_power_list(struct mt7996_phy *phy,
+++				      struct ieee80211_channel *chan,
+++				      s8 *power_list, s8 *ofdm)
+++{
+++	int n_chains = hweight16(phy->mt76->chainmask);
+++	int delta = mt76_tx_power_path_delta(n_chains) + phy->antenna_gain;
+++	s8 **table = phy->dev->mt76.afc_power_table;
+++	int i, idx = chan->hw_value / 4;
+++
+++	if (table) {
+++		if (idx >= MAX_CHANNEL_NUM_6G || !table[idx])
+++			return -EINVAL;
+++
+++		memcpy(power_list, table[idx], afc_power_table_num);
+++	} else {
+++		memset(power_list, AFC_INVALID_POWER, afc_power_table_num);
+++	}
+++
+++	*ofdm = power_list[afc_power_bw20];
+++	if (!mt7996_has_lpi_limits(phy))
+++		return 0;
+++
+++	if (*ofdm == AFC_INVALID_POWER)
+++		*ofdm = MT7996_LPI_EIRP_OFDM - delta;
+++
+++	for (i = 0; i < afc_power_table_num; i++)
+++		if (power_list[i] == AFC_INVALID_POWER)
+++			power_list[i] = mt7996_lpi_eirp[i] - delta;
+++
+++	return 0;
+++}
+++
+++static int mt7996_afc_update_power_limit(struct mt7996_phy *phy,
++ 					 struct ieee80211_channel *chan,
++ 					 struct mt76_power_limits *la,
++ 					 struct mt7996_power_path_limits *path_la,
++ 					 int *tx_power,
++ 					 struct cfg80211_chan_def *chandef)
++ {
++-	s8 *power_list, bw320_offset, target_power;
++-	int table_idx, i, bw, mcs, ru, eht, path;
+++	s8 power_list[afc_power_table_num], ofdm_power;
+++	s8 bw320_offset, target_power;
+++	int i, bw, mcs, ru, eht, path, ret;
++ 	s8 bf_offset_ofdm[] = {6, 10, 12, 14};
++ 	s8 bf_offset[] = {0, 6, 10, 12, 14, 0, 4, 6, 8, 0, 3, 5, 0, 2, 0};
++ 
++-	table_idx = chan->hw_value / 4;
++-	if (table_idx < 0 || table_idx > MAX_CHANNEL_NUM_6G ||
++-	    !dev->mt76.afc_power_table[table_idx])
++-		return -EINVAL;
++-
++-	power_list = dev->mt76.afc_power_table[table_idx];
+++	ret = mt7996_get_6ghz_power_list(phy, chan, power_list, &ofdm_power);
+++	if (ret)
+++		return ret;
++ 
++ 	switch (chandef->center_freq1) {
++ 	case 6105:
++@@ -11068,7 +11139,7 @@ static int mt7996_afc_update_power_limit
++ 		*tx_power = min_t(int, *tx_power, target_power);
++ 	}
++ 
++-	target_power = min_t(s8, (s8)*tx_power, power_list[afc_power_bw20]);
+++	target_power = min_t(s8, (s8)*tx_power, ofdm_power);
++ 	for (i = 0; i < sizeof(la->cck); i++)
++ 		la->cck[i] = min_t(s8, la->cck[i], power_list[afc_power_bw20]);
++ 	for (i = 0; i < sizeof(la->ofdm); i++)
++@@ -11167,8 +11238,8 @@ int mt7996_mcu_set_txpower_sku(struct mt
++ 
++ 		tx_power = mt76_get_rate_power_limits(mphy, mphy->chandef.chan,
++ 						      la, tx_power);
++-		if (mphy->cap.has_6ghz && dev->mt76.afc_power_table) {
++-			ret = mt7996_afc_update_power_limit(dev, mphy->chandef.chan, la, NULL,
+++		if (mt7996_has_6ghz_limits(phy)) {
+++			ret = mt7996_afc_update_power_limit(phy, mphy->chandef.chan, la, NULL,
++ 							    &tx_power, &mphy->chandef);
++ 			if (ret)
++ 				goto out;
++@@ -11221,8 +11292,8 @@ int mt7996_mcu_set_txpower_sku(struct mt
++ 
++ 	mt7996_get_power_path_limits(mphy, mphy->chandef.chan, path,
++ 				     target_power);
++-	if (mphy->cap.has_6ghz && dev->mt76.afc_power_table)
++-		mt7996_afc_update_power_limit(dev, mphy->chandef.chan, la, path,
+++	if (mt7996_has_6ghz_limits(phy))
+++		mt7996_afc_update_power_limit(phy, mphy->chandef.chan, la, path,
++ 					      &tx_power, &mphy->chandef);
++ 
++ 	skb = mt76_mcu_msg_alloc(&dev->mt76, NULL,
