@@ -71,9 +71,14 @@ driver how much power was granted. MediaTek has patches for that.
 side, plus a fix of mine so an access point still starts when its radio is also a client
 (a repeater). [Patch 0003](patches/0003-mt76-apply-AFC-power-limits.patch) makes the mt76
 driver apply the limits. Where I had to change something to fit `ubi2`, the patch says
-what and where it came from. Two of the three mt76 patches also apply to
+what and where it came from. Two of MediaTek's three mt76 patches also apply to
 [`openwrt/mt76`](https://github.com/openwrt/mt76) unchanged. The one with the limits
 doesn't yet.
+
+A grant limits the power after the antennas, so their gain counts too. That's 6 dB on
+this router, from its FCC reports. [Patch 0004](patches/0004-airoha-set-the-6-GHz-antenna-gain-of-the-W1700K.patch)
+puts it in the device tree, and [patch 0005](patches/0005-mt76-count-the-antenna-gain-in-AFC-limits.patch)
+makes the driver take it off.
 
 [`w1700k-afc`](w1700k-afc) is the part specific to this router. It unlocks the
 certificate, reads the serial number, FCC ID and GPS position, and passes them to

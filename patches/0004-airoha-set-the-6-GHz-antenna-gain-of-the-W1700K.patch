@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Patrick Steger <brain007@gmail.com>
+Date: Wed, 30 Dec 2026 11:50:41 -0500
+Subject: [PATCH] airoha: set the 6 GHz antenna gain of the W1700K
+
+An AFC grant and the FCC's low power indoor limit are both EIRP, so the
+driver has to know the antenna gain to stay within them.
+
+The FCC reports of the W1700K list a directional gain of 5.27 to 5.71 dBi
+in the 6 GHz band, depending on the frequency and the revision:
+
+  FR362704AO (2023), FR362704-01AO (2024), FR362704-03AO (2025)
+
+Use 6 dB, which covers all of them.
+
+This goes in the W1700K's own file. The XR1710G shares the common one, but
+its antennas have up to 6.96 dBi (FR411201AO).
+
+Assisted-by: Claude:claude-opus-5-6
+Signed-off-by: Patrick Steger <brain007@gmail.com>
+---
+ target/linux/airoha/dts/an7581-gemtek-common.dtsi | 2 +-
+ target/linux/airoha/dts/an7581-w1700k-ubi.dts     | 4 ++++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/target/linux/airoha/dts/an7581-gemtek-common.dtsi b/target/linux/airoha/dts/an7581-gemtek-common.dtsi
+index 1b77293..99a7352 100644
+--- a/target/linux/airoha/dts/an7581-gemtek-common.dtsi
++++ b/target/linux/airoha/dts/an7581-gemtek-common.dtsi
+@@ -251,7 +251,7 @@
+ 				nvmem-cell-names = "mac-address";
+ 			};
+ 
+-			band@2 {
++			wifi_6ghz: band@2 {
+ 				/* 6 GHz */
+ 				reg = <2>;
+ 				nvmem-cells = <&lan_mac 3>;
+diff --git a/target/linux/airoha/dts/an7581-w1700k-ubi.dts b/target/linux/airoha/dts/an7581-w1700k-ubi.dts
+index c7a0f98..cd2765d 100644
+--- a/target/linux/airoha/dts/an7581-w1700k-ubi.dts
++++ b/target/linux/airoha/dts/an7581-w1700k-ubi.dts
+@@ -106,3 +106,7 @@
+ 	pinctrl-names = "default";
+ 	pinctrl-0 = <&hsuart_pins>;
+ };
++
++&wifi_6ghz {
++	mediatek,antenna-gain-db = <6>;
++};

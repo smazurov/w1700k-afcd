@@ -1,0 +1,144 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Patrick Steger <brain007@gmail.com>
+Date: Wed, 30 Dec 2026 11:50:41 -0500
+Subject: [PATCH] mt76: count the antenna gain in AFC limits
+
+An AFC grant limits the EIRP, but the driver only takes off the gain from
+the number of chains, so the router transmits above its grant by the gain
+of its antennas. Take that off as well, from a new device tree property.
+
+A board without the property can no longer use AFC.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ ...count-the-antenna-gain-in-AFC-limits.patch | 121 ++++++++++++++++++
+ 1 file changed, 121 insertions(+)
+ create mode 100644 package/kernel/mt76/patches/mtk-9001-wifi-mt76-mt7996-count-the-antenna-gain-in-AFC-limits.patch
+
+diff --git a/package/kernel/mt76/patches/mtk-9001-wifi-mt76-mt7996-count-the-antenna-gain-in-AFC-limits.patch b/package/kernel/mt76/patches/mtk-9001-wifi-mt76-mt7996-count-the-antenna-gain-in-AFC-limits.patch
+new file mode 100644
+index 0000000..03d809a
+--- /dev/null
++++ b/package/kernel/mt76/patches/mtk-9001-wifi-mt76-mt7996-count-the-antenna-gain-in-AFC-limits.patch
+@@ -0,0 +1,121 @@
++From: Patrick Steger <brain007@gmail.com>
++Subject: [PATCH] wifi: mt76: mt7996: count the antenna gain in AFC limits
++
++An AFC grant limits the EIRP, which includes the gain of the antennas. The
++driver only takes off the gain from the number of chains, so a board
++transmits above its grant by the directional gain of its antennas.
++
++Read that gain from the device tree and take it off as well. The property
++goes in the node of the band, in whole dB, rounded up:
++
++	band@2 {
++		reg = <2>;
++		mediatek,antenna-gain-db = <6>;
++	};
++
++Refuse the AFC table if the board does not have the property, as the limits
++would be too high by an unknown amount.
++
++Assisted-by: Claude:claude-opus-5-6
++Signed-off-by: Patrick Steger <brain007@gmail.com>
++---
++ mt7996/init.c   | 27 +++++++++++++++++++++++++++
++ mt7996/mt7996.h |  2 ++
++ mt7996/vendor.c | 18 +++++++++++++++---
++ 3 files changed, 44 insertions(+), 3 deletions(-)
++
++--- a/mt7996/init.c
+++++ b/mt7996/init.c
++@@ -472,6 +472,32 @@ mt7996_regd_notifier(struct wiphy *wiphy
++ 	}
++ }
++ 
+++static void mt7996_init_antenna_gain(struct mt7996_phy *phy)
+++{
+++	struct mt76_dev *mdev = &phy->dev->mt76;
+++	u32 band, gain;
+++
+++	phy->antenna_gain = -1;
+++
+++	for_each_child_of_node_scoped(mdev->dev->of_node, np) {
+++		if (of_property_read_u32(np, "reg", &band) ||
+++		    band != phy->mt76->band_idx)
+++			continue;
+++
+++		if (of_property_read_u32(np, "mediatek,antenna-gain-db", &gain))
+++			return;
+++
+++		if (gain > MT7996_MAX_ANTENNA_GAIN) {
+++			dev_warn(mdev->dev, "band %u: invalid antenna gain\n",
+++				 band);
+++			return;
+++		}
+++
+++		phy->antenna_gain = gain * 2;
+++		return;
+++	}
+++}
+++
++ static void
++ mt7996_init_wiphy_band(struct ieee80211_hw *hw, struct mt7996_phy *phy)
++ {
++@@ -532,6 +558,7 @@ mt7996_init_wiphy_band(struct ieee80211_
++ 	mt76_set_stream_caps(phy->mt76, true);
++ 	mt7996_set_stream_vht_txbf_caps(phy);
++ 	mt7996_set_stream_he_eht_caps(phy);
+++	mt7996_init_antenna_gain(phy);
++ 	mt7996_init_txpower(phy);
++ }
++ 
++--- a/mt7996/mt7996.h
+++++ b/mt7996/mt7996.h
++@@ -121,6 +121,7 @@
++ 
++ #define MT7996_SKU_RATE_NUM		417
++ #define MT7996_SKU_PATH_NUM		494
+++#define MT7996_MAX_ANTENNA_GAIN		30	/* dBi */
++ 
++ #define MT7996_MAX_TWT_AGRT		16
++ #define MT7996_MAX_STA_TWT_AGRT		8
++@@ -659,6 +660,7 @@ struct mt7996_phy {
++ 	u32 rx_ampdu_ts;
++ 	u32 ampdu_ref;
++ 	int txpower;
+++	s8 antenna_gain; /* directional, in 0.5 dB; negative if not known */
++ 
++ 	struct mt76_mib_stats mib;
++ 	struct mt76_channel_state state_ts;
++--- a/mt7996/vendor.c
+++++ b/mt7996/vendor.c
++@@ -39,9 +39,12 @@ static int mt7996_parse_afc_table(struct
++ 	for (ch = 0; ch < MAX_CHANNEL_NUM_6G; ch++) {
++ 		memcpy(mdev->afc_power_table[ch], table + ch * afc_power_table_num,
++ 		       afc_power_table_num * sizeof(s8));
++-		for (bw = 0; bw < afc_power_table_num; bw++)
++-			if (mdev->afc_power_table[ch][bw] != AFC_INVALID_POWER)
++-				mdev->afc_power_table[ch][bw] -= delta;
+++		for (bw = 0; bw < afc_power_table_num; bw++) {
+++			s8 *power = &mdev->afc_power_table[ch][bw];
+++
+++			if (*power != AFC_INVALID_POWER)
+++				*power = max_t(int, *power - delta, S8_MIN);
+++		}
++ 	}
++ 
++ 	return 0;
++@@ -101,6 +104,15 @@ static int mt7996_vendor_txpower_ctrl(st
++ 	if (mphy->cap.has_6ghz) {
++ 		table = tb[MTK_VENDOR_ATTR_TXPOWER_CTRL_AFC_TABLE];
++ 		if (table) {
+++			if (phy->antenna_gain < 0) {
+++				dev_err(dev->mt76.dev,
+++					"AFC needs mediatek,antenna-gain-db in the device tree\n");
+++				err = -EOPNOTSUPP;
+++				goto out;
+++			}
+++
+++			/* the grant is EIRP, so it includes the antenna gain */
+++			delta += phy->antenna_gain;
++ 			err = mt7996_parse_afc_table(dev, table, delta);
++ 			if (err)
++ 				goto out;
