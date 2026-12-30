@@ -89,6 +89,12 @@ makes the driver take it off.
 [Patch 0006](patches/0006-mt76-use-LPI-limits-in-the-US-without-a-grant.patch) adds the
 LPI limits. It only does something when the country is `US`.
 
+hostapd sends the limits again each time it renews the grant. If it stops doing that,
+[patch 0007](patches/0007-mt76-drop-AFC-limits-that-are-not-renewed.patch) makes the
+driver drop them after 24 hours.
+
+Patches 0004 to 0007 are by [Patrick Steger](https://github.com/psteger).
+
 [`w1700k-afc`](w1700k-afc) is the part specific to this router. It unlocks the
 certificate, reads the serial number, FCC ID and GPS position, and passes them to
 hostapd and `afcd`.

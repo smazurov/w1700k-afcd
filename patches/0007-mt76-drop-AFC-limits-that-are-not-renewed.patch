@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Patrick Steger <brain007@gmail.com>
+Date: Wed, 30 Dec 2026 13:02:09 -0500
+Subject: [PATCH] mt76: drop AFC limits that are not renewed
+
+If hostapd hangs or is killed, the radio stays at standard power for good.
+Let the driver drop the limits itself if they are not renewed for a day.
+Also send the power limits again if the firmware did not take them.
+
+Assisted-by: Claude:claude-opus-5-6
+---
+ ...drop-AFC-limits-that-are-not-renewed.patch | 144 ++++++++++++++++++
+ 1 file changed, 144 insertions(+)
+ create mode 100644 package/kernel/mt76/patches/mtk-9003-wifi-mt76-mt7996-drop-AFC-limits-that-are-not-renewed.patch
+
+diff --git a/package/kernel/mt76/patches/mtk-9003-wifi-mt76-mt7996-drop-AFC-limits-that-are-not-renewed.patch b/package/kernel/mt76/patches/mtk-9003-wifi-mt76-mt7996-drop-AFC-limits-that-are-not-renewed.patch
+new file mode 100644
+index 0000000..ab71427
+--- /dev/null
++++ b/package/kernel/mt76/patches/mtk-9003-wifi-mt76-mt7996-drop-AFC-limits-that-are-not-renewed.patch
+@@ -0,0 +1,144 @@
++From: Patrick Steger <brain007@gmail.com>
++Subject: [PATCH] wifi: mt76: mt7996: drop AFC limits that are not renewed
++
++The driver keeps the limits of an AFC grant until hostapd replaces them. If
++hostapd hangs or is killed, the radio stays at standard power for good.
++
++hostapd sends the limits again every time that it renews the grant, which
++has to be at least daily (47 CFR 15.407(k)(8)(iv)). Drop them if that has
++not happened for a day. In the US, this brings back the LPI limits.
++
++Also send the power limits again if the firmware did not take them, as it
++keeps using the old ones until then.
++
++The table can now go away at any time, so also take the mutex to print it.
++
++Assisted-by: Claude:claude-opus-5-6
++Signed-off-by: Patrick Steger <brain007@gmail.com>
++---
++ mt7996/debugfs.c |  7 ++++++-
++ mt7996/mac.c     |  1 +
++ mt7996/mcu.c     | 23 +++++++++++++++++++++++
++ mt7996/mt7996.h  |  4 ++++
++ mt7996/vendor.c  |  2 ++
++ 5 files changed, 36 insertions(+), 1 deletion(-)
++
++--- a/mt7996/debugfs.c
+++++ b/mt7996/debugfs.c
++@@ -1333,9 +1333,11 @@ static int mt7996_afc_table_show(struct
++ 	char *end = str + sizeof(str);
++ 	int i, j;
++ 
+++	mutex_lock(&dev->mt76.mutex);
+++
++ 	if (!dev->mt76.afc_power_table || !dev->mt76.afc_power_table[0]) {
++ 		seq_printf(s, "afc table doesn't exist.\n");
++-		return 0;
+++		goto out;
++ 	}
++ 
++ 	seq_printf(s, "bw/ru :    20    40    80   160  320-1 320-2   26    52    78   "
++@@ -1352,6 +1354,9 @@ static int mt7996_afc_table_show(struct
++ 	seq_printf(s, "Unit : 0.5 dBm\n");
++ 	seq_printf(s, "NOTE : power of the table is translated to single path.\n");
++ 
+++out:
+++	mutex_unlock(&dev->mt76.mutex);
+++
++ 	return 0;
++ }
++ DEFINE_SHOW_ATTRIBUTE(mt7996_afc_table);
++--- a/mt7996/mac.c
+++++ b/mt7996/mac.c
++@@ -3515,6 +3515,7 @@ void mt7996_mac_work(struct work_struct
++ 	if (++mphy->mac_work_count == 5) {
++ 		mphy->mac_work_count = 0;
++ 
+++		mt7996_check_afc_table(phy);
++ 		mt7996_mac_update_stats(phy);
++ 		mt7996_mac_update_ple_stats(phy->dev);
++ 
++--- a/mt7996/mcu.c
+++++ b/mt7996/mcu.c
++@@ -11327,6 +11327,7 @@ err_nomem:
++ 	ret = -ENOMEM;
++ out:
++ 	kfree(la);
+++	phy->sku_retry = !!ret;
++ 	return ret;
++ }
++ 
++@@ -11369,6 +11370,28 @@ void mt7996_free_afc_table(struct mt7996
++ 	mdev->afc_power_table = NULL;
++ }
++ 
+++/* hostapd sends the table again every time that it renews the grant, so it is
+++ * gone or stuck if that did not happen for a day. Also send the limits again
+++ * if the firmware did not take them.
+++ */
+++void mt7996_check_afc_table(struct mt7996_phy *phy)
+++{
+++	struct mt7996_dev *dev = phy->dev;
+++
+++	if (!phy->mt76->cap.has_6ghz)
+++		return;
+++
+++	if (dev->mt76.afc_power_table &&
+++	    time_after_eq(jiffies, dev->afc_expires)) {
+++		dev_info(dev->mt76.dev, "AFC grant was not renewed\n");
+++		mt7996_free_afc_table(dev);
+++		phy->sku_retry = true;
+++	}
+++
+++	if (phy->sku_retry)
+++		mt7996_mcu_set_txpower_sku(phy);
+++}
+++
++ int mt7996_mcu_cp_support(struct mt7996_dev *dev, u8 mode)
++ {
++ 	__le32 cp_mode;
++--- a/mt7996/mt7996.h
+++++ b/mt7996/mt7996.h
++@@ -122,6 +122,7 @@
++ #define MT7996_SKU_RATE_NUM		417
++ #define MT7996_SKU_PATH_NUM		494
++ #define MT7996_MAX_ANTENNA_GAIN		30	/* dBi */
+++#define MT7996_AFC_TIMEOUT		(24 * 60 * 60 * HZ)
++ 
++ #define MT7996_MAX_TWT_AGRT		16
++ #define MT7996_MAX_STA_TWT_AGRT		8
++@@ -677,6 +678,7 @@ struct mt7996_phy {
++ 	bool fw_offchannel;
++ 	bool sku_limit_en;
++ 	bool sku_path_en;
+++	bool sku_retry;
++ };
++ 
++ struct mt7996_dev {
++@@ -719,6 +721,7 @@ struct mt7996_dev {
++ 	struct work_struct attlm_work;
++ 	struct work_struct cntdwn_work;
++ 	struct work_struct rdd_resume_work;
+++	unsigned long afc_expires;
++ 	struct hrtimer cntdwn_timer;
++ 	wait_queue_head_t reset_wait;
++ 	struct {
++@@ -1203,6 +1206,7 @@ void mt7996_mcu_rdd_resume_work(struct w
++ int mt7996_mcu_rdd_cmd(struct mt7996_dev *dev, int cmd, u8 rdd_idx, u8 val);
++ int mt7996_alloc_afc_table(struct mt7996_dev *dev);
++ void mt7996_free_afc_table(struct mt7996_dev *dev);
+++void mt7996_check_afc_table(struct mt7996_phy *phy);
++ int mt7996_mcu_rdd_background_enable(struct mt7996_phy *phy,
++ 				     struct cfg80211_chan_def *chandef);
++ int mt7996_mcu_set_fixed_rate_table(struct mt7996_phy *phy, u8 table_idx,
++--- a/mt7996/vendor.c
+++++ b/mt7996/vendor.c
++@@ -116,6 +116,8 @@ static int mt7996_vendor_txpower_ctrl(st
++ 			err = mt7996_parse_afc_table(dev, table, delta);
++ 			if (err)
++ 				goto out;
+++
+++			dev->afc_expires = jiffies + MT7996_AFC_TIMEOUT;
++ 		} else
++ 			mt7996_free_afc_table(dev);
++ 	}
