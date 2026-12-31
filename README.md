@@ -44,6 +44,9 @@ indoor (LPI) limits. It also uses them for the channels and widths that a grant 
 cover. LPI is only allowed indoors. While AFC is on, hostapd tries again every 3
 minutes until it gets one.
 
+One failed renewal is enough to drop to LPI. hostapd renews early, but it discards the
+old grant before it asks, even if that grant is still valid.
+
 You can see the limits from the grant, per channel and in half dBm for each antenna,
 with:
 
